@@ -7,6 +7,7 @@ import 'package:file_selector/file_selector.dart';
 
 import 'app_services.dart';
 import 'app_identity.dart';
+import 'devices_page.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -47,6 +48,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _server = TextEditingController(
       text: services.session?.server ?? services.store.setting('server') ?? '',
     );
+    _email.text = services.session?.email ?? '';
     services.addListener(_changed);
     services.refreshStartup();
   }
@@ -161,7 +163,9 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     try {
       if (_email.text.trim().isEmpty || _recoveryCode.text.trim().isEmpty) {
-        throw const AccountError('Enter your email and the code supplied by your server administrator.');
+        throw const AccountError(
+          'Enter your email and the code supplied by your server administrator.',
+        );
       }
       if (_password.text.length < 12 || _password.text.length > 1024) {
         throw const AccountError('Use a password of 12 to 1,024 characters.');
@@ -169,8 +173,12 @@ class _SettingsPageState extends State<SettingsPage> {
       if (_password.text != _confirmPassword.text) {
         throw const AccountError('The passwords do not match.');
       }
+      if (services.needsSignIn) await services.signOut();
       await services.resetPassword(
-        _server.text, _email.text, _recoveryCode.text, _password.text,
+        _server.text,
+        _email.text,
+        _recoveryCode.text,
+        _password.text,
       );
       if (!mounted) return;
       _password.clear();
@@ -182,8 +190,11 @@ class _SettingsPageState extends State<SettingsPage> {
       });
     } catch (error) {
       if (mounted) {
-        setState(() => _error = error is AccountError
-            ? error.message : 'Could not reset the password. Please try again.');
+        setState(
+          () => _error = error is AccountError
+              ? error.message
+              : 'Could not reset the password. Please try again.',
+        );
       }
     }
   }
@@ -213,8 +224,12 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 24),
         Text('Account', style: Theme.of(context).textTheme.titleLarge),
         const SizedBox(height: 12),
-        if (services.session == null) ...[
+        if (services.session == null || services.needsSignIn) ...[
           Text(services.syncStatus),
+          if (services.needsSignIn)
+            const Text(
+              'Sign in again to reconnect this device. Your cached notes and queued edits are preserved.',
+            ),
           const Text(
             'Notes are saved to your server account. Sign in or create an account to start. A local copy keeps your notes available offline.',
           ),
@@ -286,9 +301,13 @@ class _SettingsPageState extends State<SettingsPage> {
             autocorrect: false,
             decoration: InputDecoration(
               labelText: _reset ? 'New password' : 'Password',
-              helperText: _create || _reset ? 'Use at least 12 characters.' : null,
+              helperText: _create || _reset
+                  ? 'Use at least 12 characters.'
+                  : null,
             ),
-            onSubmitted: services.busy || _reset ? null : (_) => _authenticate(),
+            onSubmitted: services.busy || _reset
+                ? null
+                : (_) => _authenticate(),
           ),
           if (_reset)
             TextField(
@@ -297,12 +316,18 @@ class _SettingsPageState extends State<SettingsPage> {
               obscureText: true,
               autocorrect: false,
               enableSuggestions: false,
-              decoration: const InputDecoration(labelText: 'Confirm new password'),
+              decoration: const InputDecoration(
+                labelText: 'Confirm new password',
+              ),
               onSubmitted: services.busy ? null : (_) => _recoverPassword(),
             ),
           const SizedBox(height: 16),
           FilledButton(
-            onPressed: services.busy ? null : _reset ? _recoverPassword : _authenticate,
+            onPressed: services.busy
+                ? null
+                : _reset
+                ? _recoverPassword
+                : _authenticate,
             child: Text(
               services.busy
                   ? 'Please wait…'
@@ -338,12 +363,14 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           if (!_reset && !_create)
             TextButton(
-              onPressed: services.busy ? null : () => setState(() {
-                _reset = true;
-                _password.clear();
-                _error = null;
-                _message = null;
-              }),
+              onPressed: services.busy
+                  ? null
+                  : () => setState(() {
+                      _reset = true;
+                      _password.clear();
+                      _error = null;
+                      _message = null;
+                    }),
               child: const Text('Forgot password?'),
             ),
         ] else ...[
@@ -358,6 +385,22 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const Text(
             'Notes save to this server automatically. Offline edits are queued on this device and uploaded when connected. Signing out returns to account setup.',
+          ),
+          const SizedBox(height: 8),
+          Text(
+            services.session!.refreshToken != null
+                ? 'This trusted device stays signed in until you sign out, revoke it, or reset your password.'
+                : 'Sync once to enable persistent sign-in on this device.',
+          ),
+          TextButton(
+            onPressed: services.busy
+                ? null
+                : () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => DevicesPage(services: services),
+                    ),
+                  ),
+            child: const Text('Signed-in devices'),
           ),
           TextButton(
             onPressed: services.busy

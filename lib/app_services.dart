@@ -16,20 +16,53 @@ class AccountSession {
     required this.userId,
     required this.email,
     required this.token,
+    this.refreshToken,
+    this.deviceId,
   });
   final String server, userId, email, token;
+  final String? refreshToken, deviceId;
   String get profile => 'account:${jsonEncode([server, userId])}';
   Map<String, dynamic> toJson() => {
     'server': server,
     'userId': userId,
     'email': email,
     'token': token,
+    if (refreshToken != null) 'refreshToken': refreshToken,
+    if (deviceId != null) 'deviceId': deviceId,
   };
   factory AccountSession.fromJson(Map<String, dynamic> json) => AccountSession(
     server: json['server'] as String,
     userId: json['userId'] as String,
     email: json['email'] as String,
     token: json['token'] as String,
+    refreshToken: json['refreshToken'] as String?,
+    deviceId: json['deviceId'] as String?,
+  );
+}
+
+class AccountDevice {
+  const AccountDevice({
+    required this.id,
+    required this.name,
+    required this.createdAt,
+    required this.lastUsedAt,
+    required this.current,
+  });
+  final String id, name;
+  final DateTime createdAt, lastUsedAt;
+  final bool current;
+  factory AccountDevice.fromJson(Map<String, dynamic> json) => AccountDevice(
+    id: json['id'] as String,
+    name: json['name'] as String,
+    createdAt: DateTime.fromMillisecondsSinceEpoch(
+      (json['createdAt'] as int) * 1000,
+      isUtc: true,
+    ),
+    lastUsedAt: DateTime.fromMillisecondsSinceEpoch(
+      (json['lastUsedAt'] as int) * 1000,
+      isUtc: true,
+    ),
+    current: json['current'] as bool,
   );
 }
 
@@ -61,8 +94,9 @@ class SecureSessionVault implements SessionVault {
 }
 
 class AccountError implements Exception {
-  const AccountError(this.message);
+  const AccountError(this.message, {this.statusCode});
   final String message;
+  final int? statusCode;
   @override
   String toString() => message;
 }
@@ -73,6 +107,15 @@ class AccountApi {
   final http.Client client;
   final String? Function(String server)? certificateForServer;
   final _trustedClients = <String, http.Client>{};
+
+  static String get deviceName => switch (defaultTargetPlatform) {
+    TargetPlatform.iOS => 'iPhone / iPad',
+    TargetPlatform.macOS => 'Mac',
+    TargetPlatform.windows => 'Windows PC',
+    TargetPlatform.android => 'Android device',
+    TargetPlatform.linux => 'Linux PC',
+    TargetPlatform.fuchsia => 'Fuchsia device',
+  };
 
   static List<List<int>> certificateData(String pem, {required bool ios}) {
     if (!ios) return [utf8.encode(pem)];
@@ -201,8 +244,9 @@ class AccountApi {
         throw const AccountError('The server response is too large.');
       }
       if (response.statusCode == 401) {
-        throw const AccountError(
-          'Sign-in expired or the email/password is incorrect. Sign in again.',
+        throw AccountError(
+          path == 'login' ? 'Incorrect email or password.' : 'This device’s sign-in has ended. Sign in again. Your notes remain on this device.',
+          statusCode: 401,
         );
       }
       final json =
@@ -211,6 +255,7 @@ class AccountApi {
         throw AccountError(
           json['error'] as String? ??
               'The server could not complete this request.',
+          statusCode: response.statusCode,
         );
       }
       return json;
@@ -237,13 +282,10 @@ class AccountApi {
     final json = await request(server, create ? 'register' : 'login', {
       'email': email.trim(),
       'password': password,
+      'persistentSession': true,
+      'deviceName': deviceName,
     });
-    return AccountSession(
-      server: server,
-      userId: json['userId'] as String,
-      email: json['email'] as String,
-      token: json['token'] as String,
-    );
+    return AccountSession.fromJson({...json, 'server': server});
   }
 
   Future<Map<String, dynamic>> sync(
@@ -251,7 +293,48 @@ class AccountApi {
     List<Map<String, dynamic>> changes,
   ) => request(session.server, 'sync', {
     'changes': changes,
+    if (session.refreshToken == null) ...{
+      'persistentSession': true,
+      'deviceName': deviceName,
+    },
   }, token: session.token);
+
+  Future<AccountSession> renewSession(AccountSession session) async {
+    final json = await request(session.server, 'renew-session', {
+      'refreshToken': session.refreshToken,
+    });
+    final renewed = AccountSession.fromJson({
+      ...json,
+      'server': session.server,
+    });
+    if (renewed.profile != session.profile ||
+        renewed.refreshToken != session.refreshToken ||
+        renewed.deviceId != session.deviceId ||
+        renewed.token.isEmpty) {
+      throw const AccountError(
+        'The server returned an invalid sign-in renewal.',
+      );
+    }
+    return renewed;
+  }
+
+  Future<List<AccountDevice>> devices(AccountSession session) async {
+    final json = await request(
+      session.server,
+      'devices',
+      {},
+      token: session.token,
+    );
+    return (json['devices'] as List)
+        .map((value) => AccountDevice.fromJson(value as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> revokeDevice(AccountSession session, String deviceId) async {
+    await request(session.server, 'revoke-device', {
+      'deviceId': deviceId,
+    }, token: session.token);
+  }
 
   Future<void> resetPassword(
     String server,
@@ -267,7 +350,9 @@ class AccountApi {
   }
 
   Future<void> logout(AccountSession session) async {
-    await request(session.server, 'logout', {}, token: session.token);
+    await request(session.server, 'logout', {
+      if (session.refreshToken != null) 'refreshToken': session.refreshToken,
+    }, token: session.token);
   }
 
   void close() {
@@ -359,6 +444,7 @@ class AppServices extends ChangeNotifier {
   bool busy = false;
   bool syncing = false;
   bool syncConfirmed = false;
+  bool needsSignIn = false;
   int get pendingSyncCount => session == null ? 0 : store.pendingSyncCount;
   int notebookRevision = 0;
   Timer? _debounce, _poll;
@@ -429,6 +515,8 @@ class AppServices extends ChangeNotifier {
             userId: previous.userId,
             email: previous.email,
             token: previous.token,
+            refreshToken: previous.refreshToken,
+            deviceId: previous.deviceId,
           );
           try {
             // Verify TLS and the transferred session before touching the cache.
@@ -585,6 +673,7 @@ class AppServices extends ChangeNotifier {
         rethrow;
       }
       session = next;
+      needsSignIn = false;
       syncConfirmed = false;
       notebookRevision++;
       await _syncNow();
@@ -611,6 +700,7 @@ class AppServices extends ChangeNotifier {
         rethrow;
       }
       session = null;
+      needsSignIn = false;
       syncConfirmed = false;
       notebookRevision++;
       syncStatus = 'Signed out. Sign in to access your server notes.';
@@ -665,7 +755,7 @@ class AppServices extends ChangeNotifier {
   }
 
   Future<void> _syncNow() {
-    if (session == null || _disposed) return Future.value();
+    if (session == null || needsSignIn || _disposed) return Future.value();
     return _syncFuture ??= _synchronize().whenComplete(
       () => _syncFuture = null,
     );
@@ -678,8 +768,26 @@ class AppServices extends ChangeNotifier {
     _notify();
     try {
       final sent = store.prepareSyncChanges();
-      final response = await api.sync(account, sent);
-      if (_disposed || session != account) return;
+      final response = await _withSession((current) => api.sync(current, sent));
+      if (_disposed || session?.profile != account.profile) return;
+      if (session!.refreshToken == null &&
+          response['session'] is Map<String, dynamic>) {
+        final upgraded = AccountSession.fromJson({
+          ...response['session'] as Map<String, dynamic>,
+          'server': account.server,
+        });
+        if (upgraded.profile != account.profile ||
+            upgraded.token != session!.token ||
+            upgraded.refreshToken == null ||
+            upgraded.refreshToken!.isEmpty ||
+            upgraded.deviceId == null) {
+          throw const AccountError(
+            'The server returned an invalid device sign-in.',
+          );
+        }
+        await _saveRenewedSession(upgraded);
+      }
+      if (_disposed) return;
       store.applySync(response, sent);
       syncConfirmed = true;
       notebookRevision++;
@@ -694,6 +802,76 @@ class AppServices extends ChangeNotifier {
       syncStatus = error is AccountError ? error.message : 'Sync failed. Your notes remain on this device; retry when connected.';
     } finally {
       syncing = false;
+      _notify();
+    }
+  }
+
+  Future<void> _saveRenewedSession(AccountSession next) async {
+    try {
+      await vault.write(next);
+    } catch (_) {
+      throw const AccountError(
+        'Could not securely save sign-in renewal. Your notes remain on this device; retry syncing.',
+      );
+    }
+    if (!_disposed) session = next;
+  }
+
+  Future<T> _withSession<T>(
+    Future<T> Function(AccountSession) operation,
+  ) async {
+    final account = session!;
+    try {
+      try {
+        return await operation(account);
+      } on AccountError catch (error) {
+        if (error.statusCode != 401 || account.refreshToken == null) rethrow;
+        final next = await api.renewSession(account);
+        if (_disposed || session != account) {
+          throw const AccountError(
+            'Sign-in changed while renewing. Retry syncing.',
+          );
+        }
+        await _saveRenewedSession(next);
+        if (_disposed) {
+          throw const AccountError(
+            'The app closed while renewing sign-in. Retry syncing.',
+          );
+        }
+        return await operation(next);
+      }
+    } on AccountError catch (error) {
+      if (error.statusCode == 401) {
+        needsSignIn = true;
+        syncConfirmed = false;
+        syncStatus = error.message;
+      }
+      rethrow;
+    }
+  }
+
+  Future<List<AccountDevice>> loadDevices() async {
+    if (session == null || busy) return [];
+    busy = true;
+    _notify();
+    try {
+      await _syncFuture;
+      return await _withSession(api.devices);
+    } finally {
+      busy = false;
+      _notify();
+    }
+  }
+
+  Future<void> revokeDevice(String id) async {
+    if (session == null || busy) return;
+    busy = true;
+    _notify();
+    try {
+      await _syncFuture;
+      await _withSession((current) => api.revokeDevice(current, id));
+    } finally {
+      busy = false;
       _notify();
     }
   }

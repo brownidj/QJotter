@@ -6,6 +6,7 @@ import 'package:http/io_client.dart';
 import 'package:qjotter/app_services.dart';
 import 'package:qjotter/notes_store.dart';
 import 'package:qjotter/sqlite_notes_store.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import 'support/account_fakes.dart';
 
@@ -198,7 +199,20 @@ void main() {
     ]);
     await b.save(b.initialSnapshot.editSelected('Edited from device B 📝'));
     await sb.sync();
+    final beforeRenewal = sa.session!;
+    final serverDatabase = sqlite3.open('${temp.path}/server.sqlite3');
+    try {
+      serverDatabase.execute(
+        'UPDATE sessions SET expires=0 WHERE device_id=?',
+        [beforeRenewal.deviceId],
+      );
+    } finally {
+      serverDatabase.close();
+    }
     await sa.sync();
+    expect(sa.session!.token, isNot(beforeRenewal.token));
+    expect(vault.session!.refreshToken, beforeRenewal.refreshToken);
+    expect(sa.needsSignIn, isFalse);
     expect(a.initialSnapshot.selected.text, 'Edited from device B 📝');
     // Exercise repeated uploads while the user continues typing against the
     // real server's optimistic concurrency checks (not a permissive fake).
@@ -239,7 +253,9 @@ void main() {
     final copyId = b.initialSnapshot.selectedId;
     expect(copyId, isNot(a.initialSnapshot.selectedId));
     for (var i = 0; i < 3; i++) {
-      await b.save(b.initialSnapshot.editSelected('Continued conflict edit $i'));
+      await b.save(
+        b.initialSnapshot.editSelected('Continued conflict edit $i'),
+      );
       await sb.sync();
       await sa.sync();
       expect(a.initialSnapshot.notes, hasLength(2));
@@ -262,6 +278,20 @@ void main() {
     await sb.sync();
     expect(b.initialSnapshot.notes, hasLength(1));
     expect(b.initialSnapshot.selected.text, 'Edited from device B 📝');
+    final devices = await sa.loadDevices();
+    expect(devices, hasLength(2));
+    expect(
+      devices.singleWhere((device) => device.current).id,
+      sa.session!.deviceId,
+    );
+    await sa.revokeDevice(sb.session!.deviceId!);
+    await b.save(
+      b.initialSnapshot.editSelected('Offline edit on revoked device'),
+    );
+    await sb.sync();
+    expect(sb.needsSignIn, isTrue);
+    expect(b.pendingChanges(), isNotEmpty);
+    expect(b.initialSnapshot.selected.text, 'Offline edit on revoked device');
     await sa.signOut();
     expect(a.profile, 'device');
     expect(a.initialSnapshot.selected.text, 'Unsigned device note');
@@ -417,16 +447,26 @@ void main() {
         ]);
         expect(issued.exitCode, 0);
         await trusted.resetPassword(
-          server, 'https@example.test', (issued.stdout as String).trim(),
+          server,
+          'https@example.test',
+          (issued.stdout as String).trim(),
           'new recovery test passphrase',
         );
-        await expectLater(trusted.sync(session, []), throwsA(isA<AccountError>()));
+        await expectLater(
+          trusted.sync(session, []),
+          throwsA(isA<AccountError>()),
+        );
         final recovered = await trusted.signIn(
-          server, 'https@example.test', 'new recovery test passphrase',
+          server,
+          'https@example.test',
+          'new recovery test passphrase',
         );
         expect(recovered.userId, session.userId);
         final recoveredNotes = await trusted.sync(recovered, []);
-        expect((recoveredNotes['notes'] as List).single['text'], 'Encrypted sync fixture');
+        expect(
+          (recoveredNotes['notes'] as List).single['text'],
+          'Encrypted sync fixture',
+        );
       }, RealHttpOverrides());
     },
     timeout: const Timeout(Duration(seconds: 45)),

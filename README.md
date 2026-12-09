@@ -80,6 +80,12 @@ remain separate between users. Existing device notes are automatically added
 to the first account used on that device, once only. The editor shows whether
 changes have reached the server or are still waiting to upload.
 
+Trusted devices stay signed in with credentials held in secure storage. Sync
+access tokens renew automatically without a monthly password prompt. Open
+**Settings → Signed-in devices** to revoke a lost or retired device. Password
+recovery revokes every device for that account. See
+[persistent sign-in](docs/persistent-sign-in.md) for upgrades and recovery.
+
 The included server provides authenticated cross-device sync once hosted.
 See [storage, accounts, startup and server setup](docs/storage-accounts-and-startup.md).
 The server is installed locally; see [LAN connection and migration](docs/local-server-and-migration.md).

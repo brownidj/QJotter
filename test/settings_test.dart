@@ -281,6 +281,8 @@ void main() {
     expect(find.text('Account'), findsOneWidget);
     final toggle = find.byType(SwitchListTile);
     expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(startup.changes, [true, false]);

@@ -50,7 +50,7 @@ snapshot, preserve the entire existing `data` folder including WAL/SHM files,
 and restore the snapshot as `data/notes.sqlite3` in a new private `data` folder.
 Follow the file-permission and verification steps in
 [the migration guide](local-server-and-migration.md#move-to-another-machine-on-this-network).
-Clear restored `sessions` and `password_resets` tables before restarting so old
+Clear restored `sessions`, `trusted_devices` (schema 2), and `password_resets` tables before restarting so old
 access is not revived. Restoring also restores passwords as of that snapshot;
 users whose passwords changed later may need a new recovery code. Re-enable
 backups after checking the restored server. Restore tests use disposable databases
